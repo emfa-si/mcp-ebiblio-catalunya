@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -134,3 +135,52 @@ def test_activation_state_is_read_from_the_device_files(tmp_path: Path):
     assert toolchain.activated is False
     (tmp_path / ".adobe" / "activation.xml").write_text("<activation/>")
     assert toolchain.activated is True
+
+
+def _install_activate(monkeypatch, *, returncode=0):
+    def fake_run(cmd, **kwargs):
+        out = Path(cmd[cmd.index("--output-dir") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "device.xml").write_text("<device/>")
+        (out / "activation.xml").write_text("<activation/>")
+        return subprocess.CompletedProcess(cmd, returncode, "ok", "")
+
+    monkeypatch.setattr("odilo_ebiblio.drm.subprocess.run", fake_run)
+    monkeypatch.setattr("odilo_ebiblio.drm._binary", lambda name, bin_dir: name)
+
+
+def test_ensure_activated_accepts_nonzero_exit_when_files_exist(tmp_path, monkeypatch):
+    """libgourou can print the success line and still return non-zero."""
+    _install_activate(monkeypatch, returncode=1)
+    toolchain = AdeptToolchain(tmp_path / ".adobe")
+    toolchain.ensure_activated()
+    assert toolchain.activated
+
+
+def test_ensure_activated_removes_a_partial_device_directory(tmp_path, monkeypatch):
+    adept = tmp_path / ".adobe"
+    adept.mkdir(parents=True)
+    (adept / "stale").write_text("x")
+    _install_activate(monkeypatch)
+    toolchain = AdeptToolchain(adept)
+    toolchain.ensure_activated()
+    assert toolchain.activated
+    assert not (adept / "stale").exists()
+
+
+def test_ensure_activated_cools_down_after_failure(tmp_path, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fail(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, "", "activation refused")
+
+    monkeypatch.setattr("odilo_ebiblio.drm.subprocess.run", fail)
+    monkeypatch.setattr("odilo_ebiblio.drm._binary", lambda name, bin_dir: name)
+    toolchain = AdeptToolchain(tmp_path / ".adobe")
+    with pytest.raises(DrmError):
+        toolchain.ensure_activated()
+    with pytest.raises(DrmError) as err:
+        toolchain.ensure_activated()
+    assert "cooling down" in str(err.value)
+    assert len(calls) == 1

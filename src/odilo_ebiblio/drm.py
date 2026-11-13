@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -114,10 +115,24 @@ def _locked(lock_path: Path) -> Iterator[None]:
 class AdeptToolchain:
     """Thin wrapper around the libgourou command line utilities."""
 
-    def __init__(self, adept_dir: Path, bin_dir: Path | None = None, timeout: int = 300) -> None:
+    def __init__(
+        self,
+        adept_dir: Path,
+        bin_dir: Path | None = None,
+        timeout: int = 300,
+        activation_timeout: int = 60,
+        activation_cooldown: int = 300,
+    ) -> None:
         self.adept_dir = Path(adept_dir)
         self.bin_dir = Path(bin_dir) if bin_dir else None
         self.timeout = timeout
+        # Activation is a network call to Adobe. Keep it well below the MCP
+        # connect timeout (90 s) so the server can return a real error instead of
+        # being killed and retried while the tool is still running.
+        self.activation_timeout = activation_timeout
+        # A failed activation must not become a retry storm: remember it and fail
+        # fast for a few minutes.
+        self.activation_cooldown = activation_cooldown
 
     @property
     def activated(self) -> bool:
@@ -125,13 +140,37 @@ class AdeptToolchain:
             self.adept_dir / "activation.xml"
         ).is_file()
 
+    @property
+    def _failure_marker(self) -> Path:
+        return self.adept_dir.parent / "adept-activation-failed"
+
+    def _mark_activation_failed(self) -> None:
+        try:
+            self.adept_dir.parent.mkdir(parents=True, exist_ok=True)
+            self._failure_marker.write_text(str(time.time()), encoding="utf-8")
+        except OSError:
+            pass
+
     def ensure_activated(self) -> None:
         if self.activated:
             return
         with _locked(self.adept_dir.parent / "adept.lock"):
             if self.activated:
                 return
+            marker = self._failure_marker
+            try:
+                marker_age = time.time() - marker.stat().st_mtime
+            except OSError:
+                marker_age = None
+            if marker_age is not None and marker_age < self.activation_cooldown:
+                raise DrmError(
+                    "device activation is cooling down after a recent failure "
+                    f"({int(marker_age)}s ago); retry in "
+                    f"{int(self.activation_cooldown - marker_age)}s"
+                )
             self.adept_dir.parent.mkdir(parents=True, exist_ok=True)
+            # Never hand adept_activate an existing directory: when stdin is not
+            # a TTY it loops forever on "Would you like to continue ? [y/N]".
             if self.adept_dir.exists():
                 shutil.rmtree(self.adept_dir)
             cmd = [
@@ -141,9 +180,25 @@ class AdeptToolchain:
                 "--output-dir",
                 str(self.adept_dir),
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout)
-            if result.returncode != 0 or not self.activated:
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.activation_timeout,
+                    input="y\n",
+                )
+            except subprocess.TimeoutExpired as exc:
+                self._mark_activation_failed()
+                raise DrmError(
+                    f"device activation timed out after {self.activation_timeout}s"
+                ) from exc
+            # The device files are the contract: older libgourou builds have
+            # printed the success line and exited non-zero (and vice versa).
+            if not self.activated:
+                self._mark_activation_failed()
                 raise DrmError("device activation failed: " + _tail(result.stderr or result.stdout))
+            marker.unlink(missing_ok=True)
             os.chmod(self.adept_dir, 0o700)
             log.info("created an anonymous ADEPT device in %s", self.adept_dir)
 
