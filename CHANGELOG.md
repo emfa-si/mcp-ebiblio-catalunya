@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased — 2026-12-27
+
+**Stop on a refused or rate-limited login.** eBiblio Catalunya locks the account
+after repeated wrong logins: `/login` answers `401 ERROR_LOGIN_MUST_USE_ID` for
+an e-mail (it wants the card number as `userId`), `ERROR_LOGIN_UNKNOWN_ID` for an
+unknown card, and after repeated failures `429
+ERROR_TOO_MANY_LOGIN_ATTEMPTS` with `Retry-After: 900`.
+
+- `OdiloClient.login()` raises `AuthenticationError` for a 401 (with the
+  `errorCode` in the message) and the new `RateLimitError` (carrying
+  `retry_after` and `error_code`) for any HTTP 429 response; `_request` now
+  turns a 429 on any route into `RateLimitError`.
+- A refused or rate-limited login is cached for the client's process, so a
+  second `login()`/`ensure_login()` raises immediately without hitting
+  `/login` again.
+- README documents the card-number requirement and the lockout behaviour; tests
+  pin both the 429 shape and the no-retry rule.
+
 ## 0.2.1 — 2026-11-01
 
 **Books, not only the press.** Fetching a *book* from the Catalan catalogue is a

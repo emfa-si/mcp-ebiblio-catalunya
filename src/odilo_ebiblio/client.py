@@ -56,6 +56,43 @@ class AuthenticationError(OdiloError):
     """Login was refused, or the session expired and could not be renewed."""
 
 
+class RateLimitError(OdiloError):
+    """The platform asked us to stop (HTTP 429); wait ``retry_after`` seconds."""
+
+    def __init__(self, message: str, *, retry_after: int | None = None,
+                 error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.error_code = error_code
+
+
+def _retry_after_seconds(headers: Any) -> int | None:
+    """The numeric ``Retry-After`` header, if present."""
+    try:
+        items = headers.items()
+    except AttributeError:
+        return None
+    for key, value in items:
+        if str(key).lower() == "retry-after":
+            text = str(value).strip()
+            return int(text) if text.isdigit() else None
+    return None
+
+
+def _error_code(response: Any) -> str | None:
+    """Odilo's ``errorCode`` field from a JSON error response, if present."""
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - not every error body is JSON
+        try:
+            payload = json.loads(getattr(response, "text", "") or "")
+        except Exception:  # noqa: BLE001
+            return None
+    if isinstance(payload, dict) and payload.get("errorCode"):
+        return str(payload["errorCode"])
+    return None
+
+
 def normalise_title(text: str) -> str:
     """Casefold, strip accents and punctuation so titles compare as words."""
     decomposed = unicodedata.normalize("NFKD", text or "")
@@ -258,6 +295,9 @@ class OdiloClient:
         self._token_at: float = 0.0
         self.patron_id: str | None = None
         self.patron_name: str | None = None
+        #: A refused or rate-limited login is not retried by this process;
+        #: repeated bad attempts are what locks the library account.
+        self._login_error: OdiloError | None = None
 
     # ------------------------------------------------------------------ plumbing
     def _headers(self, *, auth: bool = True, form: bool = False) -> dict[str, str]:
@@ -280,6 +320,14 @@ class OdiloClient:
         if form is not None:
             kwargs["data"] = form
         response = self.session.request(method, url, timeout=self.settings.timeout, **kwargs)
+        if response.status_code == 429:
+            code = _error_code(response)
+            retry_after = _retry_after_seconds(getattr(response, "headers", {}))
+            detail = code or (response.text or "")[:160]
+            message = f"HTTP 429 for {url}" + (f": {detail}" if detail else "")
+            if retry_after is not None:
+                message += f" (Retry-After {retry_after}s)"
+            raise RateLimitError(message, retry_after=retry_after, error_code=code)
         if response.status_code not in allow:
             raise RequestFailure(response.status_code, url, response.text)
         return response
@@ -316,20 +364,36 @@ class OdiloClient:
 
     # -------------------------------------------------------------------- patron
     def login(self) -> dict[str, Any]:
-        """Authenticate the patron; the session cookie is what patron routes need."""
-        token = self.token()
-        response = self._request(
-            "POST", "/login",
-            form=f"userId={self.settings.username}&password={self.settings.password}",
-            allow=(200, 401),
-        )
+        """Authenticate the patron; the session cookie is what patron routes need.
+
+        A refused login is cached for this process, and a rate-limited one is
+        raised as :class:`RateLimitError`: Odilo locks the account for a while
+        after repeated wrong credentials, so callers must not retry in a loop.
+        """
+        if self._login_error is not None:
+            raise self._login_error
+        self.token()
+        try:
+            response = self._request(
+                "POST", "/login",
+                form=f"userId={self.settings.username}&password={self.settings.password}",
+                allow=(200, 401),
+            )
+        except RateLimitError as error:
+            self._login_error = error
+            raise
         if response.status_code == 401:
-            raise AuthenticationError(f"login refused: {response.text[:160]}")
+            code = _error_code(response)
+            error = AuthenticationError(
+                f"login refused: {code or response.text[:160]}")
+            self._login_error = error
+            raise error
         payload = response.json()
         self.patron_id = str(payload.get("id") or "") or None
         self.patron_name = payload.get("name")
         if not self.patron_id:
             raise AuthenticationError("login response carried no patron id")
+        self._login_error = None
         log.debug("logged in as patron %s", self.patron_id)
         return payload
 

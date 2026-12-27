@@ -17,6 +17,7 @@ from odilo_ebiblio.client import (
     AuthenticationError,
     Checkout,
     OdiloClient,
+    RateLimitError,
     Record,
     RequestFailure,
     is_acsm,
@@ -63,6 +64,29 @@ def test_login_refusal_is_an_authentication_error(settings, token_response):
     with pytest.raises(AuthenticationError) as err:
         client.login()
     assert "UNKNOWN_ID" in str(err.value)
+    # A refused login is cached: a second call must not hit /login again and
+    # work towards the account lockout.
+    with pytest.raises(AuthenticationError):
+        client.login()
+    assert len([c for c in session.calls if "/login" in c["url"]]) == 1
+
+
+def test_login_rate_limit_carries_retry_after_and_is_not_retried(settings, token_response):
+    session = FakeSession([
+        ("/token", token_response),
+        ("/login", FakeResponse(
+            429, text='{"errorCode":"ERROR_TOO_MANY_LOGIN_ATTEMPTS"}',
+            headers={"Retry-After": "900"},
+        )),
+    ])
+    client = OdiloClient(settings, transport=session)
+    with pytest.raises(RateLimitError) as err:
+        client.login()
+    assert err.value.retry_after == 900
+    assert err.value.error_code == "ERROR_TOO_MANY_LOGIN_ATTEMPTS"
+    with pytest.raises(RateLimitError):
+        client.login()
+    assert len([c for c in session.calls if "/login" in c["url"]]) == 1
 
 
 def test_search_reads_the_records_key_not_data(settings, token_response):

@@ -32,7 +32,7 @@ GET  /opac/api/v2/patrons/{pid}/checkouts
 POST /opac/api/v2/checkouts/{cid}/return        patronId=
 ```
 
-Three traps are worth knowing before touching this code:
+Four traps are worth knowing before touching this code:
 
 1. **The `Accept` header must be the SPA's own value**
    (`application/json, text/plain, */*`). Without it `/login` answers **HTTP
@@ -42,6 +42,13 @@ Three traps are worth knowing before touching this code:
    list and no error, so a search "works" and finds nothing.
 3. **There is no `context` parameter.** Inventing one (a natural guess for an
    OPAC API) produces `400 Context not valid`.
+4. **A refused login must not be retried.** `userId` is the library card number,
+   not the e-mail: an e-mail returns `ERROR_LOGIN_MUST_USE_ID`, an unknown card
+   `ERROR_LOGIN_UNKNOWN_ID`, and repeated failures lock the account (`HTTP 429`
+   with `errorCode: ERROR_TOO_MANY_LOGIN_ATTEMPTS` and `Retry-After: 900`).
+   `OdiloClient` raises `AuthenticationError` for a refusal and
+   `RateLimitError` (with `retry_after`) for a 429, and caches the failure for
+   the process, so callers must stop rather than attempt another login.
 
 Also: the query string of the checkout call is *also* its form body — Odilo's
 house style throughout the API. And the per-checkout `token` inside
@@ -177,7 +184,7 @@ call shapes above — the URL, the body, the headers and the parsing keys.
 
 | variable | meaning |
 | --- | --- |
-| `CATALUNYA_EBIBLIO_USERNAME` / `_PASSWORD` | card and PIN (or the generic `EBIBLIO_USERNAME` / `EBIBLIO_PASSWORD`) |
+| `CATALUNYA_EBIBLIO_USERNAME` / `_PASSWORD` | card number (not e-mail) and PIN (or the generic `EBIBLIO_USERNAME` / `EBIBLIO_PASSWORD`) |
 | `EBIBLIO_BASE_URL` | default `https://biblioteca.ebiblio.cat` |
 | `EBIBLIO_DATA_DIR` | downloads and the ADEPT device (default `/data`) |
 | `EBIBLIO_LIBGOUROU_BIN_DIR` | where the libgourou binaries live |
